@@ -57,8 +57,8 @@ const DEFAULTS = {
   numberRe: '^(?:問題?|Q|第)?\\s*([0-9０-９]{1,4})\\s*(?:問|[.．、:：)）]|\\s)\\s*',
   answerRe: '^(?:A|Ａ|答え?|解答|正解)\\s*[.．:：】)）]\\s*',
   excludeRe: [
-    '【[^】]{0,20}[◯○〇×✕✖][^】]{0,12}】',
-    '【スルー】',
+    '【[^】]*[◯○〇◎×✕✖][^】]*】',
+    '【(?:スルー|未使用|改作)[^】]*】',
     '→\\s*(?:\\d+(?:st|nd|rd|th)|優勝)\\s*[!！]*',
   ].join('\n'),
 };
@@ -81,19 +81,20 @@ async function readPage(pdf, n, OPS) {
     if (i.str === undefined || i.str === '') continue;
     items.push({ s: fixChars(i.str), x: i.transform[4] - x0, y: i.transform[5] - y0, w: i.width, h: Math.hypot(i.transform[2], i.transform[3]) || i.height });
   }
-  const { colors, images } = await readOps(page, OPS, x0, y0);
+  const { colors, images, rules } = await readOps(page, OPS, x0, y0);
   const slashes = items.flatMap(i => [...i.s].filter(c => c === '/' || c === '／').map(() => i));
   if (slashes.length === colors.length) {
     let k = 0;
     for (const i of items) { const c = []; for (const ch of i.s) if (ch === '/' || ch === '／') c.push(colors[k++]); if (c.length) i.sc = c; }
   }
   page.cleanup();
-  return { n, W: x1 - x0, H: y1 - y0, items, images };
+  return { n, W: x1 - x0, H: y1 - y0, items, images, rules };
 }
 // 「/」の文字色と、画像の位置を調べる
 async function readOps(page, OPS, x0, y0) {
-  const colors = [], images = [];
-  let ops; try { ops = await page.getOperatorList(); } catch { return { colors, images }; }
+  const colors = [], images = [], rules = [];
+  let ops; try { ops = await page.getOperatorList(); } catch { return { colors, images, rules }; }
+  const S = new Set([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]), stroked = (o, i) => S.has(o.fnArray[i + 1]);
   const mul = (m, t) => [m[0]*t[0]+m[2]*t[1], m[1]*t[0]+m[3]*t[1], m[0]*t[2]+m[2]*t[3], m[1]*t[2]+m[3]*t[3], m[0]*t[4]+m[2]*t[5]+m[4], m[1]*t[4]+m[3]*t[5]+m[5]];
   let col = '0,0,0', m = [1,0,0,1,0,0]; const st = [];
   ops.fnArray.forEach((f, i) => {
@@ -103,12 +104,22 @@ async function readOps(page, OPS, x0, y0) {
     else if (f === OPS.transform) m = mul(m, a);
     else if (f === OPS.setFillRGBColor) col = Array.from(a).join(',');
     else if (f === OPS.showText) { for (const g of a[0]) if (g && g.unicode) for (const c of g.unicode) if (c === '/' || c === '／') colors.push(col); }
+    else if (f === OPS.constructPath) {
+      const [o, c] = a; let k = 0, px = 0, py = 0;
+      const seg = (x1, y1, x2, y2) => { const p = [m[0]*x1+m[2]*y1+m[4], m[1]*x1+m[3]*y1+m[5]], q = [m[0]*x2+m[2]*y2+m[4], m[1]*x2+m[3]*y2+m[5]]; if (Math.abs(p[1] - q[1]) < 2 && Math.abs(p[0] - q[0]) > 15) rules.push({ y: (p[1] + q[1]) / 2 - y0, x1: Math.min(p[0], q[0]) - x0, x2: Math.max(p[0], q[0]) - x0 }); };
+      for (const t of o) {
+        if (t === OPS.rectangle) { const [x, y, w, h] = [c[k], c[k+1], c[k+2], c[k+3]]; k += 4; if (Math.abs(h) < 2 || Math.abs(w) < 2) seg(x, y, x + w, y + h); else if (stroked(ops, i)) { seg(x, y, x + w, y); seg(x, y + h, x + w, y + h); } }
+        else if (t === OPS.moveTo) { px = c[k++]; py = c[k++]; }
+        else if (t === OPS.lineTo) { const x = c[k++], y = c[k++]; seg(px, py, x, y); px = x; py = y; }
+        else if (t === OPS.curveTo) { px = c[k+4]; py = c[k+5]; k += 6; } else if (t === OPS.curveTo2 || t === OPS.curveTo3) { px = c[k+2]; py = c[k+3]; k += 4; }
+      }
+    }
     else if (f === OPS.paintImageXObject || f === OPS.paintInlineImageXObject || f === OPS.paintJpegXObject) {
       const w = Math.hypot(m[0], m[1]), h = Math.hypot(m[2], m[3]);
       images.push({ x: m[4] - x0, y: m[5] - y0 + Math.min(0, m[3]), w, h });
     }
   });
-  return { colors, images };
+  return { colors, images, rules };
 }
 
 /* ---------- 行・ルビ ---------- */
@@ -126,9 +137,14 @@ function splitRuby(items) {
   const body = mode(hs) || 10;
   const base = [], ruby = [];
   for (const i of items) {
-    if (i.s.trim() && i.h <= body * 0.68 && /^[\u3040-\u30ffー・\s]+$/.test(i.s)) ruby.push(i); else base.push(i);
+    if (i.s.trim() && i.h <= body * 0.68 && /^[\u3040-\u30ff\uff65-\uff9fー・\s]+$/.test(i.s)) ruby.push({ ...i, s: i.s.replace(/\s/g, '').normalize('NFKC') }); else base.push(i);
   }
   const real = base.filter(i => i.s.trim()), rest = [];
+  // 右上の小さい数字(m/s² など)を、もとの行に戻す
+  for (const i of real) if (i.h <= body * 0.75 && /^[0-9]{1,2}$/.test(i.s.trim())) {
+    const b = real.find(q => q !== i && q.h > body * 0.8 && i.y - q.y > body * 0.15 && i.y - q.y < body * 0.7 && Math.abs(q.x + q.w - i.x) < 2.5);
+    if (b) { i.y = b.y; i.s = [...i.s.trim()].map(c => '⁰¹²³⁴⁵⁶⁷⁸⁹'[c]).join(''); }
+  }
   for (const r of ruby) {
     const c = r.x + r.w / 2;
     const b = real.filter(i => r.y - i.y > 2 && r.y - i.y < body * 1.5 && i.x - 1 <= c && i.x + i.w + 1 >= c).sort((p, q) => q.y - p.y)[0]
@@ -155,6 +171,7 @@ function lineParts(line) {
       if (p && n && n.x - p.x - p.w < n.h * 0.12) return;       // 実際にはすき間がない
       if (p?.ruby && Math.max(...p.ruby.map(r => r.x + r.w)) > p.x + p.w + 0.8) return;
       if (n?.ruby && Math.min(...n.ruby.map(r => r.x)) < n.x - 0.8) return;
+      if (p?.ruby && n?.ruby && n.x - p.x - p.w < n.h * 0.95) return;  // ルビのための字間
       parts.push({ t: ' ' }); return;
     }
     let s = i.s;
@@ -216,7 +233,11 @@ function render(parts, ruby, opt) {
 }
 
 /* ---------- 表形式 ---------- */
-const isNum = i => /^\s*[0-9０-９]{1,4}\s*$/.test(i.s);
+const ANSHEAD = /^[■◆●▼□【〈＜<\s]*.{0,20}(?:解答|答え|正解)(?:一覧|編|集|例)?[】〉＞>\s]*$/;
+const isNum = i => /^\s*(?:問|Q)?\s*[0-9０-９]{1,4}\s*[.．)）]?\s*$/.test(i.s);
+const numOf = s => +toHalf(s).replace(/\D/g, '');
+const endsQ = s => /(?:[？?。]|ください|答えよ|せよ)[」』｣"”)）】\s/／]*$/.test(s);
+const lineText = l => l.items.map(i => i.s).join('').trim();
 const firstReal = l => l.items.find(i => i.s.trim());
 const numHead = l => {                    // 行の先頭が、独立した問題番号か(「1R」や「19世紀」のように文字が続くものは除く)
   const f = firstReal(l); if (!isNum(f)) return false;
@@ -224,17 +245,73 @@ const numHead = l => {                    // 行の先頭が、独立した問�
   return !n || n.x - f.x - f.w > 2;
 };
 
-function partition(lines, nums) {         // 上下中央ぞろえの表:各組の中心が番号の高さに近くなるように分ける
-  const L = lines.length, N = nums.length;
-  if (L < N) { const g = nums.map(() => []); for (const l of lines) { let b = 0; nums.forEach((n, i) => { if (Math.abs(n.y - l.y) < Math.abs(nums[b].y - l.y)) b = i; }); g[b].push(l); } return g; }
-  const D = Array.from({ length: N + 1 }, () => Array(L + 1).fill(Infinity)), P = Array.from({ length: N + 1 }, () => Array(L + 1).fill(0));
-  D[0][0] = 0;
-  for (let i = 1; i <= N; i++) for (let j = i; j <= L; j++) for (let k = i - 1; k < j; k++) {
-    if (D[i - 1][k] === Infinity) continue;
-    const c = D[i - 1][k] + Math.abs((lines[k].y + lines[j - 1].y) / 2 - nums[i - 1].y);
+// 行の集まりを問題ごとに分ける。番号の高さ・文末の「？」・罫線の3つを手がかりに、全体でいちばん無理のない分け方を選ぶ。
+// pre:前のページの問題の続きが先頭にあってもよいか
+function partition(lines, nums, { body, rules = [], pre = 0 }) {
+  const L = lines.length, N = nums.length, text = lines.map(l => !l.pic && endsQ(lineText(l))), empty = nums.map(() => []);
+  const cut = lines.map((l, i) => i && rules.some(r => r.y < lines[i - 1].y - body * 0.1 && r.y > l.y + body * 0.6));    // i行目の上に罫線がある
+  const cutsIn = (k, j) => { let c = 0; for (let t = k + 1; t < j; t++) if (cut[t]) c++; return c; };
+  const solve = top => {
+    const D = Array.from({ length: N + 1 }, () => Array(L + 1).fill(Infinity)), P = Array.from({ length: N + 1 }, () => Array(L + 1).fill(-1));
+    D[0][0] = 0; for (let j = 1; j <= L; j++) if (lines[j - 1].y > nums[0].y - body * 0.5) D[0][j] = pre + j * 0.1;
+    const any = cut.some(Boolean);
+    for (let i = 1; i <= N; i++) for (let j = 0; j <= L; j++) for (let k = 0; k <= j; k++) {
+      if (D[i - 1][k] === Infinity) continue; let c = D[i - 1][k];
+      if (k === j) c += body * 4;
+      else {
+        const f = lines[k].y, e = lines[j - 1].y, n = nums[i - 1].y; c += Math.abs((top ? f : (f + e) / 2) - n);
+        if (!text[j - 1] && !lines[j - 1].pic) c += body * 1.2;
+        for (let t = k; t < j - 1; t++) if (text[t]) c += body * 0.6;
+        if (any) c += cutsIn(k, j) * body * 3 + (k && !cut[k] ? body : 0);
+      }
+      if (c < D[i][j]) { D[i][j] = c; P[i][j] = k; }
+    }
+    return { c: D[N][L], P };
+  };
+  const t = solve(true), m = solve(false), r = t.c <= m.c ? t : m; if (r.c === Infinity) return Object.assign(empty, { pre: [] });
+  const g = []; let j = L; for (let i = N; i > 0; i--) { const k = r.P[i][j]; g.unshift(lines.slice(k, j)); j = k; }
+  g.pre = lines.slice(0, j); return g;
+}
+// 解答欄の行を、すでに決まった問題の範囲に割り当てる(上ぞろえ・中央ぞろえのどちらでもよい)
+function assignAnswers(lines, rows, body, rules) {
+  const L = lines.length, N = rows.length, D = Array.from({ length: N + 1 }, () => Array(L + 1).fill(Infinity)), P = Array.from({ length: N + 1 }, () => Array(L + 1).fill(0));
+  const cut = lines.map((l, i) => i && rules.some(r => r.y < lines[i - 1].y - body * 0.1 && r.y > l.y + body * 0.6));
+  const gaps = lines.slice(1).map((l, i) => lines[i].y - l.y), pitch = gaps.length ? Math.min(...gaps.filter(g => g > body * 0.9), body * 3) : body * 1.5;
+  for (let j = 0; j <= L; j++) D[0][j] = j ? (lines[j - 1].y > rows[0].t + body ? j * body * 0.5 : Infinity) : 0;
+  for (let i = 1; i <= N; i++) { const { t, b, n } = rows[i - 1]; for (let j = 0; j <= L; j++) for (let k = 0; k <= j; k++) {
+    if (D[i - 1][k] === Infinity) continue; let c = D[i - 1][k];
+    if (k === j) c += body * 2.5;
+    else {
+      const f = lines[k].y, e = lines[j - 1].y; c += Math.min(Math.abs(f - t), Math.abs((f + e) / 2 - (t + b) / 2), Math.abs((f + e) / 2 - n));
+      for (let x = k + 1; x < j; x++) { if (cut[x]) c += body * 3; const g = lines[x - 1].y - lines[x].y; if (g > pitch * 1.45) c += g - pitch; }
+    }
     if (c < D[i][j]) { D[i][j] = c; P[i][j] = k; }
+  } }
+  const g = []; let j = L; for (let i = N; i > 0; i--) { const k = P[i][j]; g.unshift(lines.slice(k, j)); j = k; } g.pre = lines.slice(0, j); return g;
+}
+// 2段組み:右半分にも長い文のついた番号の列があれば、左右を別のページとして扱う
+function splitColumns(p) {
+  const { base, body } = splitRuby(p.items.map(i => ({ ...i }))), heads = [];
+  for (const l of toLines(base)) {
+    const it = l.items.filter(i => i.s.trim());
+    it.forEach((i, k) => {
+      const prev = it[k - 1]; if (prev && i.x - prev.x - prev.w < body * 0.8) return;
+      const m = toHalf(i.s).match(/^\s*(?:問|Q)?\s*(\d{1,3})\s*(?:[.．、:：)）]\s*(.*))?$/); if (!m) return;
+      let end = i.x + i.w; for (let t = k + 1; t < it.length && it[t].x - end < body * 2.5; t++) end = it[t].x + it[t].w;
+      heads.push({ x: i.x, y: l.y, v: +m[1], w: end - i.x });
+    });
   }
-  const g = []; let j = L; for (let i = N; i > 0; i--) { const k = P[i][j]; g.unshift(lines.slice(k, j)); j = k; } return g;
+  const R = heads.filter(h => h.x > p.W * 0.4 && h.x < p.W * 0.65), x = mode(R.map(h => Math.round(h.x / 4))); if (x === null) return [p];
+  const c = R.filter(h => Math.abs(h.x - x * 4) < 8).sort((a, b) => b.y - a.y), left = heads.filter(h => h.x < p.W * 0.25);
+  const up = a => a.every((h, i) => !i || h.v > a[i - 1].v);
+  if (c.length < 2 || left.length < 2 || !up(c) || c.filter(h => h.w > p.W * 0.28).length < c.length * 0.6) return [p];
+  const cutX = Math.min(...c.map(h => h.x)) - 2, cross = base.filter(i => i.s.trim() && i.x < cutX - 1 && i.x + i.w > cutX + 1 && i.y < c[0].y + body);
+  if (cross.length > 1) return [p];
+  const top = Math.max(c[0].y, ...left.map(h => h.y)) + body * 1.2, L = { ...p, W: p.W, col: 1 }, Rr = { ...p, col: 2 };
+  L.items = p.items.filter(i => i.y > top || i.x < cutX); L.images = p.images.filter(i => i.x < cutX); L.rules = p.rules;
+  const dx = cutX - Math.min(...left.map(h => h.x)) + 2;
+  Rr.items = p.items.filter(i => i.y <= top && i.x >= cutX).map(i => ({ ...i, x: i.x - dx })); Rr.images = p.images.filter(i => i.x >= cutX).map(i => ({ ...i, x: i.x - dx })); Rr.rules = p.rules.map(r => ({ ...r, x1: r.x1 - dx, x2: r.x2 - dx }));
+  return [L, Rr];
 }
 function gutter(items, qx) {              // 問題文と解答の間の、文字がない縦の帯を探す
   const xs = items.filter(i => i.s.trim() && i.x >= qx - 2); if (!xs.length) return null;
@@ -247,7 +324,7 @@ function gutter(items, qx) {              // 問題文と解答の間の、文�
   return best && (best[0] + best[1]) / 2;
 }
 
-function extractTable(pages, log) {
+function extractTable(pages, log, opt) {
   const votes = [];
   for (const p of pages) {
     const { base, body } = splitRuby(p.items); p.base = base; p.body = body; p.lines = toLines(base);
@@ -272,19 +349,15 @@ function extractTable(pages, log) {
     const key = [...groups.keys()].find(k => Math.abs(k - v) <= 1) ?? v;
     const numsAll = p.lines.filter(l => { const f = firstReal(l); return numHead(l) && f.x + f.w < key - 2; });
     if (!numsAll.length) continue;
-    p.qx = key; p.nums = numsAll.map(l => ({ y: l.y, v: +toHalf(firstReal(l).s.trim()), it: firstReal(l) }));
+    p.qx = key; p.nums = numsAll.map(l => ({ y: l.y, v: numOf(firstReal(l).s), it: firstReal(l) }));
     p.other = p.lines.filter(l => firstReal(l).x < key - 3 && !numsAll.includes(l));
     const ng = new Set([...p.other.flatMap(l => l.items), ...p.nums.map(n => n.it)]);
     p.cells = p.base.filter(i => !ng.has(i) && i.x >= key - 3 && p.lines.some(l => l.items.includes(i)));
     if (!groups.has(key)) groups.set(key, []); groups.get(key).push(p);
   }
   for (const [qx, ps] of groups) {
-    const gx = gutter(ps.flatMap(p => p.cells), qx); let near = 0, all = 0;
-    for (const p of ps) {
-      p.gx = gx; p.ql = toLines(p.cells.filter(i => gx === null || i.x < gx)); p.al = gx === null ? [] : toLines(p.cells.filter(i => i.x >= gx));
-      for (const n of p.nums) { all++; if (p.ql.some(l => Math.abs(l.y - n.y) < 2.5)) near++; }
-    }
-    const top = near / all >= 0.9; for (const p of ps) p.top = top;
+    const gx = gutter(ps.flatMap(p => p.cells), qx);
+    for (const p of ps) { p.gx = gx; p.ql = toLines(p.cells.filter(i => gx === null || i.x < gx)); p.al = gx === null ? [] : toLines(p.cells.filter(i => i.x >= gx)); }
   }
   const rows = []; let heads = [];
   for (const p of pages) {
@@ -292,21 +365,20 @@ function extractTable(pages, log) {
     const ev = [];
     for (const l of other) {
       const t = l.items.map(i => i.s).join('').replace(/\s+/g, ' ').trim();
-      const big = l.h >= p.body * 1.15, mark = /^[■◆●▼□＜<]/.test(t);
+      const big = l.h >= p.body * 1.15, mark = /^[■◆●▼□＜<]/.test(t) || /^【[^】]{2,15}】$/.test(t) || ANSHEAD.test(t);
       if ((big || mark) && t.length < 50) ev.push({ y: l.y, head: t.replace(/^[■◆●▼□]\s*/, ''), h: l.h });
-      else log.push({ page: p.n, text: t, why: '表の外の文' });
+      else ev.push({ y: l.y, out: t });
     }
     if (p.nums) {
-      let qg, ag;
-      if (p.top) {
-        const put = ls => { const g = p.nums.map(() => []); g.pre = []; for (const l of ls) { let k = -1; p.nums.forEach((n, i) => { if (n.y >= l.y - 2.5) k = i; }); (k < 0 ? g.pre : g[k]).push(l); } return g; };
-        qg = put(p.ql); ag = put(p.al);
-        const last = rows[rows.length - 1];
-        if (last && !ev.some(e => e.y > p.nums[0].y)) { if (qg.pre.length) { last.qp.push(...qg.pre); last.span = true; } if (ag.pre.length) last.ap.push(...ag.pre); }
-      } else {
-        // 画像も行の中身として数えると、図のある問題でも上下の区切りがずれない
-        const pic = p.images.filter(im => im.w * im.h > 1500 && im.w < p.W * 0.95 && im.x >= p.qx - 6 && im.y > p.H * 0.06).map(im => ({ y: im.y, items: [], pic: true }));
-        qg = partition([...p.ql, ...pic].sort((a, b) => b.y - a.y), p.nums).map(g => g.filter(l => !l.pic)); ag = p.al.length ? partition(p.al, p.nums) : p.nums.map(() => []); }
+      const pic = p.images.filter(im => im.w * im.h > 1500 && im.w < p.W * 0.95 && im.x >= p.qx - 6 && im.y > p.H * 0.06).map(im => ({ y: im.y, items: [], pic: true }));
+      const last = rows[rows.length - 1], rl = (a, b) => p.rules.filter(r => Math.min(r.x2, b) - Math.max(r.x1, a) > (b - a) * 0.5), R = p.gx || p.W * 0.9;
+      const open = last && !ev.some(e => e.y > p.nums[0].y) && !endsQ(last.qp.map(lineText).join(''));
+      let qg = partition([...p.ql, ...pic].sort((a, b) => b.y - a.y), p.nums, { body: p.body, rules: rl(p.qx, R), pre: open ? 0 : p.body * 6 });
+      const pre = qg.pre.filter(l => !l.pic); qg = qg.map(g => g.filter(l => !l.pic));
+      const ext = p.nums.map((n, i) => ({ n: n.y, t: qg[i].length ? qg[i][0].y : n.y, b: qg[i].length ? qg[i][qg[i].length - 1].y : n.y }));
+      const ag = p.al.length ? assignAnswers(p.al, ext, p.body, rl(R, R + 60)) : p.nums.map(() => []);
+      if (last && pre.length) { last.qp.push(...pre); last.span = true; }
+      if (last && ag.pre?.length) last.ap.push(...ag.pre);
       p.nums.forEach((n, i) => {
         const ys = [...qg[i], ...ag[i], n].map(l => l.y);
         ev.push({ y: Math.max(...ys), row: { no: String(n.v), qp: qg[i], ap: ag[i], page: p.n, y1: Math.max(...ys) + p.body * 1.3, y0: Math.min(...ys) - p.body * 0.5, H: p.H, img: false, numY: n.y } });
@@ -314,9 +386,19 @@ function extractTable(pages, log) {
       const rs = ev.filter(e => e.row).map(e => e.row);
       for (const im of p.images) if (im.w * im.h > 1500 && im.w < p.W * 0.95 && im.x >= p.qx - 6) { const c = im.y + im.h / 2; const r = rs.reduce((a, b) => Math.abs(a.numY - c) < Math.abs(b.numY - c) ? a : b); r.img = true; r.y0 = Math.min(r.y0, im.y); r.y1 = Math.max(r.y1, im.y + im.h); }
     }
+    let buf = [];
     for (const e of ev.sort((a, b) => b.y - a.y)) {
-      if (e.head) { heads = heads.filter(h => h.h > e.h + 0.5); heads.push({ h: e.h, t: e.head }); }
-      else { e.row.sec = heads.map(h => h.t).join(' '); rows.push(e.row); }
+      if (e.head) { heads = heads.filter(h => h.h > e.h + 0.5); heads.push({ h: e.h, t: e.head, used: false }); buf = []; }
+      else if (e.out) {
+        // 見出しのすぐ後が説明文なら、問題の見出しではない(ルール、コラムなど)
+        const a = e.out.match(new RegExp(opt.answerRe));
+        if (a && buf.length && endsQ(buf.map(x => x.out).join(''))) {
+          const name = [...(heads.length ? [heads[heads.length - 1].t] : []), ''].find(x => x !== undefined), L = t => ({ items: [{ s: t, x: 0, y: e.y, w: 0, h: p.body }] });
+          rows.push({ no: '', sec: name, qp: buf.map(x => L(x.out)), ap: [L(e.out.slice(a[0].length))], page: p.n, y1: buf[0].y + p.body * 1.3, y0: e.y - p.body * 0.5, H: p.H, free: true }); buf = []; if (heads.length && !heads[heads.length - 1].used) heads.pop();
+        } else { buf.push(e); log.push({ page: p.n, text: e.out, why: '表の外の文' }); }
+        if (!a && !/^【/.test(heads[heads.length - 1]?.t || '')) heads = heads.filter(h => h.used);
+      }
+      else { for (const h of heads) h.used = true; e.row.sec = heads.map(h => h.t).join(' '); rows.push(e.row); buf = []; }
     }
   }
   return rows;
@@ -324,47 +406,145 @@ function extractTable(pages, log) {
 
 /* ---------- 「答え.」などの目印がある形式 ---------- */
 function extractMarker(pages, opt, log) {
-  const nre = new RegExp(opt.numberRe), are = new RegExp(opt.answerRe), rows = []; let sec = '', cur = null, inA = false;
+  const nre = new RegExp(opt.numberRe), are = new RegExp(opt.answerRe), inl = new RegExp('(?<=[？?。])\\s*(?=' + opt.answerRe.replace(/^\^/, '') + ')'), rows = []; let sec = '', cur = null, inA = false;
   for (const p of pages) {
     if (!p.base) { const r = splitRuby(p.items); p.base = r.base; p.body = r.body; }
     for (const l of toLines(p.base)) {
-      const t = l.items.map(i => i.s).join('').trim(), edge = l.y < p.H * 0.065 || l.y > p.H * 0.945;
+      const raw = l.items.map(i => i.s).join(''), t = raw.trim(), edge = l.y < p.H * 0.065 || l.y > p.H * 0.945;
       if (edge && /^[\s\-–—]*\d+[\s\-–—/]*\d*$/.test(t)) { log.push({ page: p.n, text: t, why: 'ページ番号' }); continue; }
-      if ((l.h >= p.body * 1.15 || /^[■◆●▼□＜<]/.test(t)) && t.length < 50) { sec = t.replace(/^[■◆●▼□]\s*/, ''); cur = null; continue; }
-      const cut = n => { let k = n; const it = []; for (const i of l.items) { if (k >= i.s.length) { k -= i.s.length; continue; } it.push(k ? { ...i, s: i.s.slice(k) } : i); k = 0; } return { ...l, items: it }; };
-      const raw = l.items.map(i => i.s).join(''), lead = raw.length - raw.trimStart().length;
-      const a = t.match(are), n = t.match(nre);
-      if (a && cur) { inA = true; cur.ap.push(cut(lead + a[0].length)); }
-      else if (n && (!cur || inA || +toHalf(n[1]) === +cur.no + 1)) { cur = { no: String(+toHalf(n[1])), qp: [cut(lead + n[0].length)], ap: [], page: p.n, y1: l.y + p.body * 1.3, H: p.H, sec }; inA = false; rows.push(cur); }
-      else if (cur) { (inA ? cur.ap : cur.qp).push(l); }
+      const n = t.match(nre);
+      if (!n && (l.h >= p.body * 1.15 || /^[■◆●▼□＜<]/.test(t) || ANSHEAD.test(t)) && t.length < 50) { sec = t.replace(/^[■◆●▼□]\s*/, ''); cur = null; continue; }
+      const part = (a, b) => { let k = a, left = b - a; const it = []; for (const i of l.items) { if (k >= i.s.length) { k -= i.s.length; continue; } const s = i.s.slice(k, k + left); if (s) it.push({ ...i, s }); left -= s.length; k = 0; if (left <= 0) break; } return { ...l, items: it }; };
+      const lead = raw.length - raw.trimStart().length, a = t.match(are), done = () => inA || endsQ(cur.qp.map(lineText).join(''));
+      const v = n ? numOf(n[1]) : 0, next = n && (!cur || v === +cur.no + 1 || (done() && (v === 1 || (v > +cur.no && v <= +cur.no + 3))) || (inA && v > 0));
+      let from = -1;
+      if (a && cur) { inA = true; cur.ap.push(part(lead + a[0].length, raw.length)); }
+      else if (next) { cur = { no: String(v), qp: [], ap: [], page: p.n, y1: l.y + p.body * 1.3, H: p.H, sec }; inA = false; rows.push(cur); from = lead + n[0].length; }
+      else if (cur) from = 0;
       else { log.push({ page: p.n, text: t, why: '問題の外の文' }); continue; }
+      if (from >= 0) {
+        const m = inA ? null : raw.slice(from).match(inl);
+        if (m) { const c = from + m.index; cur.qp.push(part(from, c)); const r = raw.slice(c), q = r.trimStart().match(are); cur.ap.push(part(c + r.length - r.trimStart().length + q[0].length, raw.length)); inA = true; }
+        else (inA ? cur.ap : cur.qp).push(part(from, raw.length));
+      }
       if (cur && cur.page === p.n) cur.y0 = l.y - p.body * 0.5;
     }
   }
+  // 目印がなく「問題文？」の次の行が解答になっている形
+  const tail = rows.filter(r => !r.ap.length).map(r => { let k = -1; r.qp.forEach((l, i) => { if (endsQ(lineText(l))) k = i; }); return [r, k]; }).filter(([r, k]) => k >= 0 && k < r.qp.length - 1 && r.qp.slice(k + 1).map(lineText).join('').length <= 40);
+  if (tail.length > rows.length * 0.7) for (const [r, k] of tail) r.ap = r.qp.splice(k + 1);
   return rows;
+}
+
+/* ---------- 離れた場所にある解答 ---------- */
+// 「1.東京  51.大阪」のように番号と解答が並ぶ部分を、見出しごと・ページごとに読む
+function answerBlocks(pages) {
+  const blocks = []; let head = '', fresh = true;
+  for (const p of pages) {
+    const { base, body } = splitRuby(p.items.map(i => ({ ...i }))), lines = toLines(base, 3); let reg = [];
+    const flush = () => { if (reg.length) { const e = readAnswers(reg, body, p); if (e.length) blocks.push({ head, fresh, page: p.n, y1: reg[0].y + body, y0: reg[reg.length - 1].y - body, entries: e }); fresh = false; } reg = []; };
+    for (const l of lines) {
+      const t = lineText(l); if ((l.y < p.H * 0.065 || l.y > p.H * 0.945) && /^[\s\-–—]*\d+[\s\-–—/]*\d*$/.test(t)) continue;
+      if (t.length < 50 && (ANSHEAD.test(t) || /^[■◆▼□＜<]/.test(t) || l.h >= body * 1.15 && !/^\d/.test(t))) { flush(); head = t; fresh = true; } else reg.push(l);
+    }
+    flush();
+  }
+  return blocks;
+}
+function readAnswers(lines, body, p) {
+  const seg = [];
+  for (const l of lines) {
+    let cur = null;
+    for (const i of l.items) {
+      if (!i.s.trim()) { if (cur) cur.items.push(i); continue; }
+      const num = /^\s*[0-9０-９]{1,3}\s*$/.test(i.s);
+      if (cur && i.x - cur.x2 < body * 0.8 && !(cur.num && i.x - cur.x2 > 2)) { cur.items.push(i); cur.x2 = i.x + i.w; cur.num = false; }
+      else { cur = { x: i.x, x2: i.x + i.w, y: l.y, items: [i], num }; seg.push(cur); }
+    }
+  }
+  const nums = [], rest = [];
+  for (const s of seg) {
+    const raw = s.items.map(i => i.s).join(''), m = toHalf(raw).match(/^\s*(?:問|Q|第)?\s*(\d{1,3})\s*(?:問|[.．、:：)）\]】])\s*/);
+    if (m) { let k = m[0].length; const it = []; for (const i of s.items) { if (k >= i.s.length) { k -= i.s.length; continue; } it.push(k ? { ...i, s: i.s.slice(k) } : i); k = 0; } nums.push({ v: +m[1], x: s.x, x2: it.length ? it[0].x + (it[0].s === s.items[0].s ? 0 : 1) : s.x2, y: s.y, parts: it.some(i => i.s.trim()) ? [{ y: s.y, items: it }] : [], pre: true }); }
+    else if (s.num) nums.push({ v: numOf(raw), x: s.x, x2: s.x2, y: s.y, parts: [], s });
+    else rest.push(s);
+  }
+  // 数字だけの断片は、縦に見て増えていく列だけを番号とみなす(数字の解答と区別する)
+  const bare = nums.filter(n => !n.pre).sort((a, b) => a.x + a.x2 - b.x - b.x2), cols = [];
+  for (const n of bare) { const c = cols.find(c => Math.abs((c[0].x + c[0].x2) - (n.x + n.x2)) < 16 || Math.abs(c[0].x2 - n.x2) < 3); c ? c.push(n) : cols.push([n]); }
+  const ok = new Set(nums.filter(n => n.pre));
+  for (const c of cols) { c.sort((a, b) => b.y - a.y); if (c.length > 1 && c.every((n, i) => !i || n.v > c[i - 1].v)) c.forEach(n => ok.add(n)); else for (const n of c) rest.push(n.s); }
+  const N = nums.filter(n => ok.has(n)); if (N.length < 3) return [];
+  for (const s of rest) {
+    let best = null, bs = Infinity;
+    for (const n of N) {
+      if (n.x2 > s.x + 2 && !(n.pre && n.x <= s.x + 2)) continue;
+      if (N.some(o => o !== n && Math.abs(o.y - s.y) < body * 2 && o.x > n.x + 10 && o.x <= s.x)) continue;
+      const d = n.y - s.y, c = d >= -2 ? Math.max(0, d) : -d * 1.3; if (c < bs) { bs = c; best = n; }
+    }
+    if (best && bs < body * 4) best.parts.push({ y: s.y, items: s.items });
+  }
+  return N.map(n => ({ v: n.v, body, y: n.y, ap: n.parts.sort((a, b) => b.y - a.y), page: p.n })).filter(e => e.ap.length);
+}
+function linkAnswers(rows, pages, notes) {
+  const need = r => !r.ap.length && !r.free; if (rows.filter(need).length < 3) return rows;
+  const raw = answerBlocks(pages), groups = [];
+  for (const b of raw) {
+    const t = b.entries.map(e => e.ap.map(lineText).join('')), med = median(t.map(x => x.length)), q = t.filter(endsQ).length / t.length;
+    if (q > 0.2 || med > 30) continue;
+    const g = groups[groups.length - 1], has = g && new Set(g.e.map(e => e.v));
+    if (g && !b.fresh && b.entries.filter(e => has.has(e.v)).length < b.entries.length * 0.3) { g.e.push(...b.entries); g.blocks.push(b); } else groups.push({ head: b.head, e: [...b.entries], blocks: [b] });
+  }
+  // 解答のページから誤って問題として拾った行を取り除く
+  const inBlock = (r, g) => g.blocks.some(b => b.page === r.page && r.y1 - 15 <= b.y1 + 5 && r.y1 >= b.y0);
+  const secs = []; for (const r of rows) { const s = secs[secs.length - 1]; if (s && s.key === r.sec && !(r.no && +r.no === 1 && s.rows.length > 1)) s.rows.push(r); else secs.push({ key: r.sec, rows: [r] }); }
+  const real = secs.filter(s => s.rows.filter(need).length >= s.rows.length * 0.8 && s.rows.filter(r => endsQ(r.qp.map(lineText).join(''))).length >= s.rows.length * 0.4);
+  const key = s => s.replace(/模範|解答|答え|正解|問題|一覧|編|集|[■◆●▼□【】〈〉＜＞<>・\s]/g, ''), used = new Set(), drop = new Set(); let n = 0;
+  real.forEach((s, si) => {
+    const want = new Set(s.rows.map(r => +r.no)); let best = null, bs = 0.5;
+    groups.forEach((g, gi) => {
+      const hit = new Set(g.e.map(e => e.v).filter(v => want.has(v))).size / want.size; if (hit < 0.5) return;
+      const first = s.rows[0], k = key(first.sec || ''), h = key(g.head || ''), after = g.blocks[0].page >= first.page;
+      const sc = hit + (k && h && (k.includes(h) || h.includes(k)) ? 1 : 0) + (used.has(gi) ? -0.6 : 0) + (after ? 0.2 : 0) - Math.abs(gi - si) * 0.01; if (sc > bs) { bs = sc; best = gi; }
+    });
+    if (best === null) return; used.add(best); const by = new Map(); for (const e of groups[best].e) if (!by.has(e.v)) by.set(e.v, e);
+    for (const r of s.rows) { const e = by.get(+r.no); if (e && need(r)) { r.ap = e.ap; r.apage = e.page; r.abody = e.body; n++; } }
+  });
+  for (const gi of used) for (const r of rows) if (!r.free && inBlock(r, groups[gi])) drop.add(r);
+  if (n) notes.push(`離れた場所にある解答を${n}問に結びつけました`);
+  return rows.filter(r => !drop.has(r));
 }
 
 /* ---------- まとめ ---------- */
 async function extract(pdf, OPS, options = {}, onProgress = () => {}) {
   const opt = { ...DEFAULTS, ...options }, pages = [], log = [];
-  const cache = pdf.__pages;
+  const cache = pdf.__pages, full = [];
   for (let n = 1; n <= pdf.numPages; n++) { pages.push(cache ? structuredClone(cache[n - 1]) : await readPage(pdf, n, OPS)); onProgress(n, pdf.numPages); }
   if (!cache) pdf.__pages = structuredClone(pages);
   const chars = pages.reduce((a, p) => a + p.items.reduce((b, i) => b + i.s.trim().length, 0), 0);
   if (chars < pdf.numPages * 5) return { rows: [], log, pages: pdf.numPages, scanned: true, notes: [] };
   const textless = pages.filter(p => !p.items.some(i => i.s.trim())).map(p => p.n);
+  full.push(...pages.map(p => ({ ...p, items: p.items.map(i => ({ ...i })) })));
+  const cols = pages.flatMap(splitColumns); const twoCol = cols.length > pages.length; pages.splice(0, pages.length, ...cols);
   let rows = [], used = opt.mode;
-  if (opt.mode !== 'marker') { rows = extractTable(pages, log); used = 'table'; }
-  if (opt.mode === 'marker' || (opt.mode === 'auto' && (rows.length < 3 || rows.every(r => !r.ap.length)))) {
-    const l2 = [], m = extractMarker(pages, opt, l2);
-    if (opt.mode === 'marker' || m.filter(r => r.ap.length).length > rows.filter(r => r.ap.length).length) { rows = m; used = 'marker'; log.length = 0; log.push(...l2); }
+  const notes = [], copy = () => pages.map(p => ({ ...p, items: p.items.map(i => ({ ...i })) }));
+  const score = rs => rs.reduce((a, r, i) => a + (endsQ(r.qp.map(lineText).join('')) || /[？?。]/.test(r.qp.map(lineText).join('')) ? 1 : 0) + (i && +r.no === +rs[i - 1].no + 1 ? 0.5 : 0) + (r.ap.length ? 0.2 : 0), 0);
+  if (opt.mode !== 'marker') { rows = extractTable(copy(), log, opt); used = 'table'; }
+  if (opt.mode !== 'table') {
+    const l2 = [], m = extractMarker(copy(), opt, l2);
+    if (opt.mode === 'marker' || score(m) > score(rows) * 1.05) { rows = m; used = 'marker'; log.length = 0; log.push(...l2); }
   }
+  rows = linkAnswers(rows, full, notes);
+  // 見出しがないまま番号が1に戻ったら、別の企画として分ける
+  const parts = new Map(); { let prev = null, c = 0; for (const r of rows) { if (r.free) continue; if (!prev || prev.sec !== r.sec) c = (parts.get(r.sec) || 0) + 1; else if (+r.no <= prev.n - 5 || (+r.no === 1 && prev.n > 1)) c++; parts.set(r.sec, c); prev = { sec: r.sec, n: +r.no }; r.part = c; } }
+  for (const r of rows) if (!r.free && parts.get(r.sec) > 1) r.sec = r.sec ? `${r.sec} (${r.part})` : `パート${r.part}`;
   // 区切りの「/」だけ色が違う場合は、その色で見分ける
   const cnt = new Map(); let sl = 0;
   for (const r of rows) for (const l of r.qp) for (const i of l.items) for (const c of i.sc || []) { cnt.set(c, (cnt.get(c) || 0) + 1); sl++; }
-  const body = mode(['0,0,0', ...pages.flatMap(() => [])]);
+  const body = '0,0,0';
   const top = [...cnt].sort((a, b) => b[1] - a[1])[0];
   const marker = top && top[0] !== body && top[1] >= 5 && top[1] / sl > 0.8 ? top[0] : null;
+  const mathLike = (ls, ref = 0) => { const it = ls.flatMap(l => l.items).filter(i => i.s.trim() && !/^[\s\d.]*$/.test(i.s)), h = Math.max(ref, ...ls.flatMap(l => l.items).map(i => i.h)); return it.length > 1 && it.filter(i => i.s.trim().length === 1 && /[a-zA-Z]/.test(i.s) && i.h < h * 0.86).length >= 2; };
   const ex = opt.excludeRe.split('\n').map(s => s.trim()).filter(Boolean).map(s => new RegExp(s, 'g'));
   let out = rows.map((r, k) => {
     const qp = joinLines(r.qp), ap = joinLines(r.ap);
@@ -375,11 +555,11 @@ async function extract(pdf, OPS, options = {}, onProgress = () => {}) {
     for (const m of removed) log.push({ page: r.page, no: r.no, text: m, why: '解答欄の記録' });
     return {
       id: k + 1, sec: r.sec || '', no: r.no, q: q.s || REVIEW, a: ans.trim() || REVIEW, page: r.page, y0: r.y0, y1: r.y1, H: r.H,
-      flags: [...new Set([...q.flags, ...(r.img ? ['画像がある問題'] : [])])],
+      flags: [...new Set([...q.flags, ...(r.img ? ['画像がある問題'] : []), ...(ap.length && mathLike(r.ap, r.abody) ? ['数式の記号が抜けている可能性'] : [])])],
       src: { q: norm(render(qp, 'drop', { slash: false }).s), a: norm(render(ap, 'drop', { slash: false }).s), a2: norm(render(ap, 'paren', { slash: false }).s) },
     };
   });
-  const notes = [];
+  if (twoCol) notes.push('2段組みとして読みました');
   if (textless.length) notes.push(`文字データのないページ:${textless.join('、')}`);
   if (marker) notes.push('区切りの「/」を文字色で見分けました');
   // 問題だけのページと、後ろの解答つきページが重なっているときは、解答つきの方に寄せる
@@ -404,7 +584,7 @@ async function extract(pdf, OPS, options = {}, onProgress = () => {}) {
 function selfCheck(rows) {
   const by = new Map(); for (const r of rows) { if (!by.has(r.sec)) by.set(r.sec, []); by.get(r.sec).push(r); }
   return [...by].map(([sec, rs]) => {
-    const n = rs.map(r => +r.no).filter(Number.isFinite), seen = new Set(), dup = new Set();
+    const n = rs.filter(r => r.no !== '').map(r => +r.no).filter(Number.isFinite), seen = new Set(), dup = new Set();
     for (const x of n) seen.has(x) ? dup.add(x) : seen.add(x);
     const miss = [], u = [...seen].sort((a, b) => a - b);
     for (let i = 1; i < u.length; i++) { const g = u[i] - u[i - 1]; if (g === 2) miss.push(String(u[i] - 1)); else if (g > 2) miss.push(`${u[i - 1] + 1}〜${u[i] - 1}`); }
@@ -449,7 +629,7 @@ const RULES = [
   [/[ \u3000]+(?=[、。・？」』）])/g, '', '記号の前の空白'], [/(?<=[「『（])[ \u3000]+/g, '', '記号の後の空白'],
   [/[\u2e80-\u2fdf]/g, c => c.normalize('NFKC'), 'PDFの文字化け(部首の文字)'],
 ];
-const PAIRS = { '」': '「', '』': '『', '）': '（', ')': '(', '】': '【', '〉': '〈', '》': '《', '〕': '〔' };
+const PAIRS = { '」': '「', '』': '『', '）': '（', ')': '(', '】': '【', '〉': '〈', '》': '《', '｣': '｢', '〕': '〔' };
 const OPEN = new Set(Object.values(PAIRS));
 function findTypos(rows) {
   const all = rows.flatMap(r => [r.q, r.a]), out = [];
@@ -464,7 +644,7 @@ function findTypos(rows) {
     if (!spaced) for (const m of s.matchAll(jpGap)) add(m.index, m[0].length, '', '文の途中の空白');
     if (half > full * 5) for (const m of s.matchAll(/[０-９]+/g)) add(m.index, m[0].length, m[0].normalize('NFKC'), '全角の数字');
     const st = [];
-    [...s.matchAll(/[「」『』（）()【】〈〉《》〔〕]/g)].forEach(m => {
+    [...s.matchAll(/[「」『』（）()【】〈〉《》〔〕｢｣]/g)].forEach(m => {
       const c = m[0];
       if (OPEN.has(c)) st.push(m); else if (st.length && st[st.length - 1][0] === PAIRS[c]) st.pop();
       else add(m.index, 1, null, 'カッコの対応がない');
@@ -504,7 +684,7 @@ const toTSV = rows => '企画名\t数字\t問題文\t解答\n' + rows.map(r => [
 const $ = id => document.getElementById(id);
 const el = (t, p = {}, ...c) => { const e = document.createElement(t); for (const k in p) k in e && k !== 'role' ? e[k] = p[k] : e.setAttribute(k, p[k]); e.append(...c.filter(x => x !== null && x !== undefined)); return e; };
 const S = { pdf: null, pdfRows: [], corpus: null, rows: [], log: [], notes: [], off: new Set(), tab: 'all', sel: null, page: 1, undo: [], kept: new Set(), next: 1e6, pasted: false, busy: false };
-let opt = { ...DEFAULTS }; try { opt = { ...opt, ...JSON.parse(localStorage.getItem('quiz-anki-opt') || '{}') }; } catch {}
+let opt = { ...DEFAULTS }; try { opt = { ...opt, ...JSON.parse(localStorage.getItem('toidashi-opt2') || '{}') }; } catch {}
 
 /* PDF.js は同じファイルに圧縮して入れてあり、外部から読み込まない */
 async function unzip(id) {
@@ -690,7 +870,7 @@ $('dSet').onclose = async () => {
   const v = $('dSet').returnValue; if (v !== 'ok' && v !== 'reset') return;
   const n = { ...DEFAULTS }; if (v === 'ok') for (const k in SET) n[SET[k]] = $(k).value;
   try { [n.numberRe, n.answerRe, ...n.excludeRe.split('\n')].forEach(s => new RegExp(s)); } catch { say('正規表現の書き方に誤りがあります。設定は変えていません。'); return; }
-  opt = n; try { localStorage.setItem('quiz-anki-opt', JSON.stringify(opt)); } catch {}
+  opt = n; try { localStorage.setItem('toidashi-opt2', JSON.stringify(opt)); } catch {}
   await run(null);
 };
 addEventListener('beforeunload', e => { if (S.undo.length) e.preventDefault(); });
