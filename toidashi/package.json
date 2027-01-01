@@ -1,0 +1,3 @@
+{ "name": "toidashi", "version": "1.0.0", "private": true, "type": "module",
+  "scripts": { "build": "node build.mjs", "test": "node --test test/extract.test.js" },
+  "devDependencies": { "pdfjs-dist": "4.10.38" } }

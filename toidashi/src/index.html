@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src blob: data:; font-src blob: data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>トイダシ｜問題集PDF → Anki CSV</title>
+<style>/*CSS*/</style></head><body>
+<header><h1 aria-label="トイダシ">トイ<i>/</i>ダシ</h1><p id="file">クイズの問題集PDFから、Anki用CSVを作る</p>
+<nav><button id="undo" disabled>取り消す</button><button id="btnPaste">表を貼り付ける</button><button id="btnSet" disabled>抽出の設定</button><label class="btn">PDFを開く<input id="pick" type="file" accept="application/pdf,.pdf" hidden></label></nav></header>
+<div id="msg" role="status" hidden></div>
+<section id="start"><label id="drop" for="pick2"><strong>問題集のPDFをここに置く</strong><span>またはクリックして選ぶ</span><input id="pick2" type="file" accept="application/pdf,.pdf"></label>
+<p>PDFはこのブラウザの中だけで処理し、外部には送信しません。ページを閉じると消えます。</p></section>
+<main id="work" hidden>
+<div id="left"><div id="tabs" role="tablist"></div><div id="list"></div></div>
+<aside id="right"><div id="pg"><button id="pv" aria-label="前のページ">‹</button><span id="pn"></span><button id="nx" aria-label="次のページ">›</button></div><div id="sheet"><canvas id="cv"></canvas><div id="mark" hidden></div></div><p id="nopdf">PDFを開くと、ここに原文のページを表示して照合します。</p></aside>
+</main>
+<footer id="out" hidden><label>問題集名(タグ)<input id="book" type="text" placeholder="空欄ならつけません"></label>
+<label class="ck"><input id="merge" type="checkbox" checked>同じ問題は1枚にまとめる</label><p id="sum"></p>
+<button id="copy">表をコピー</button><button id="tsv">表を保存</button><button id="csv" class="pri">Anki用CSVを保存</button></footer>
+<dialog id="dPaste"><form method="dialog"><h2>抽出済みの表を貼り付ける</h2><p>「企画名・数字・問題文・解答」の4列のタブ区切り。PDFも開いていれば、原文と照合します。</p><textarea id="ta" rows="12" spellcheck="false" aria-label="表"></textarea><menu><button value="x">やめる</button><button value="ok" class="pri">取り込む</button></menu></form></dialog>
+<dialog id="dSet"><form method="dialog"><h2>抽出の設定</h2>
+<label>問題集の形<select id="sMode"><option value="auto">自動で判断</option><option value="table">表(番号・問題文・解答の列)</option><option value="marker">「答え:」などの目印</option></select></label>
+<label>問題文のルビ<select id="sRubyQ"><option value="drop">入れない</option><option value="paren">カッコで入れる</option></select></label>
+<label>解答のルビ<select id="sRubyA"><option value="paren">カッコで入れる</option><option value="drop">入れない</option></select></label>
+<label>解答から除く文字(正規表現、1行に1つ)<textarea id="sEx" rows="4" spellcheck="false"></textarea></label>
+<label>問題番号の書式(目印の形だけで使用)<input id="sNum" spellcheck="false"></label>
+<label>解答の目印(目印の形だけで使用)<input id="sAns" spellcheck="false"></label>
+<p>抽出をやり直すと、画面での修正は消えます。</p>
+<menu><button value="reset">初期設定に戻す</button><button value="x">やめる</button><button value="ok" class="pri">抽出し直す</button></menu></form></dialog>
+<script type="text/plain" id="z-pdf">/*PDF*/</script><script type="text/plain" id="z-worker">/*WORKER*/</script><script type="text/plain" id="z-cmap">/*CMAP*/</script>
+<script type="module">/*APP*/</script></body></html>
